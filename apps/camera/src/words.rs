@@ -9,6 +9,13 @@ pub static CHINESE: &[(&str, &str)] = &[
     ("Developing", "正在处理"),
     ("Developing {count} photos", "正在处理 {count} 张照片"),
     ("Saved to Pictures", "已保存到图片"),
+    ("Recording", "正在录制"),
+    ("Saving video...", "正在保存视频..."),
+    ("Video saved", "视频已保存"),
+    ("Recording failed: {error}", "录制失败：{error}"),
+    ("Portrait depth...", "正在获取景深..."),
+    ("Depth saved", "景深已保存"),
+    ("Portrait: {error}", "人像：{error}"),
     // The gallery.
     ("Photos", "照片"),
     ("Photo", "照片"),

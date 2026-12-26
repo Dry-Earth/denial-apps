@@ -132,6 +132,15 @@ pub struct Camera {
     preview: Option<Arc<RenderImage>>,
     zoom: f32,
     grid: bool,
+    /// Video mode: the shutter starts and stops a recording.
+    video_mode: bool,
+    /// A recording is running (confirmed by braun), or requested.
+    recording: bool,
+    record_pending: bool,
+    /// The rear torch is on.
+    torch: bool,
+    /// portraitd is computing a dual-camera depth map.
+    portrait_busy: bool,
     /// Seconds the timer waits; 0 is off.
     timer: u32,
     /// When the timer takes the photo.
@@ -232,6 +241,11 @@ impl Camera {
             preview: None,
             zoom: 1.0,
             grid: false,
+            video_mode: false,
+            recording: false,
+            record_pending: false,
+            torch: false,
+            portrait_busy: false,
             timer: 0,
             countdown: None,
             _countdown: None,
@@ -491,7 +505,38 @@ impl Camera {
                 self.note(error);
                 self.quit_if_replaced(cx);
             }
-            Event::Failed(error) => self.state = State::Failed(error.into()),
+            Event::Recording { .. } => {
+                self.record_pending = false;
+                self.recording = true;
+                self.note(tr("Recording").to_string());
+            }
+            Event::RecordSaved(_, _, _) => {
+                self.record_pending = false;
+                self.recording = false;
+                self.note(tr("Video saved").to_string());
+            }
+            Event::RecordFailed(error) => {
+                self.record_pending = false;
+                self.recording = false;
+                self.note(fill("Recording failed: {error}", &[("error", &error)]));
+            }
+            Event::DepthSaved(_) => {
+                self.portrait_busy = false;
+                self.state = State::Opening;
+                self.note(tr("Depth saved").to_string());
+                let _ = self.commands.try_send(Command::PortraitDone);
+            }
+            Event::DepthFailed(error) => {
+                self.portrait_busy = false;
+                self.state = State::Opening;
+                self.note(fill("Portrait: {error}", &[("error", &error)]));
+                let _ = self.commands.try_send(Command::PortraitDone);
+            }
+            Event::Failed(error) => {
+                self.recording = false;
+                self.record_pending = false;
+                self.state = State::Failed(error.into());
+            }
         }
         cx.notify();
     }
@@ -543,7 +588,9 @@ impl Camera {
         let closed = !self.shown || self.screen != Screen::Camera;
         if closed != self.closed && self.commands.try_send(Command::Hide(closed)).is_ok() {
             self.closed = closed;
-            if !closed {
+            if closed {
+                self.torch = false;
+            } else {
                 self.state = State::Opening;
             }
         }
@@ -631,13 +678,60 @@ impl Camera {
 
     /// Opens camera `id`, unless a burst is being taken; true if asked.
     fn open(&mut self, id: String) -> bool {
-        if self.capturing || self.commands.try_send(Command::Open(id.clone())).is_err() {
+        if self.capturing || self.recording || self.record_pending || self.portrait_busy {
+            return false;
+        }
+        if self.torch {
+            self.torch = false;
+            let _ = self.commands.try_send(Command::Torch(false));
+        }
+        if self.commands.try_send(Command::Open(id.clone())).is_err() {
             return false;
         }
         self.camera = Some(id);
         self.state = State::Opening;
         self.mark = None;
         true
+    }
+
+    fn record(&mut self, cx: &mut Context<Self>) {
+        if self.portrait_busy || !matches!(self.state, State::Live) {
+            return;
+        }
+        if self.recording {
+            if self.commands.try_send(Command::RecordStop).is_ok() {
+                self.record_pending = true;
+                self.note(tr("Saving video...").to_string());
+                cx.notify();
+            }
+        } else if !self.record_pending && self.commands.try_send(Command::RecordStart).is_ok() {
+            self.record_pending = true;
+            cx.notify();
+        }
+    }
+
+    fn toggle_torch(&mut self, cx: &mut Context<Self>) {
+        if self.portrait_busy || self.recording || self.record_pending {
+            return;
+        }
+        let on = !self.torch;
+        if self.commands.try_send(Command::Torch(on)).is_ok() {
+            self.torch = on;
+            cx.notify();
+        }
+    }
+
+    fn portrait(&mut self, cx: &mut Context<Self>) {
+        if self.portrait_busy || self.recording || self.record_pending || self.capturing {
+            return;
+        }
+        if self.commands.try_send(Command::Portrait).is_ok() {
+            self.portrait_busy = true;
+            self.torch = false;
+            self.state = State::Opening;
+            self.note(tr("Portrait depth...").to_string());
+            cx.notify();
+        }
     }
 
     /// A lens button: camera `id` at `crop`.
@@ -793,6 +887,20 @@ impl Camera {
                 this.grid = !this.grid;
                 cx.notify();
             }));
+        let video = button("video")
+            .child(icon(Icon::Video, px(20.), tint(self.video_mode)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.recording && !this.record_pending && !this.portrait_busy {
+                    this.video_mode = !this.video_mode;
+                    cx.notify();
+                }
+            }));
+        let torch = button("torch")
+            .child(icon(Icon::Sun, px(20.), tint(self.torch)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_torch(cx)));
+        let portrait = button("portrait")
+            .child(icon(Icon::Person, px(20.), tint(self.portrait_busy)))
+            .on_click(cx.listener(|this, _, _, cx| this.portrait(cx)));
         div()
             .absolute()
             .top(px(top))
@@ -810,7 +918,10 @@ impl Camera {
                     .items_center()
                     .gap(px(2.))
                     .child(timer)
-                    .child(grid),
+                    .child(grid)
+                    .child(video)
+                    .when(self.facing == Facing::Back, |bar| bar.child(torch))
+                    .child(portrait),
             )
     }
 
@@ -953,7 +1064,8 @@ impl Camera {
     fn controls(&self, room: (f32, f32), now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
         let look = &self.look;
         let foreground = look.palette.foreground;
-        let ready = matches!(self.state, State::Live) && !self.capturing;
+        let ready = matches!(self.state, State::Live) && !self.capturing && !self.portrait_busy;
+        let video_red = 0xffff453a;
         let newest = self.photos.first().and_then(|path| self.thumbnails.get(path)).cloned();
         let last = newest.map(|thumbnail| {
             let grow = self.arrival.map_or(1.0, |arrival| decelerate(arrival.progress(now)));
@@ -977,14 +1089,20 @@ impl Camera {
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.open_viewer(0, false, window, cx)))
         });
-        let disc = if self.countdown.is_some() {
-            div().size(px(STOP)).rounded(px(6.)).bg(solid(foreground))
+        let video_active = self.video_mode && (self.recording || self.record_pending);
+        let disc = if self.countdown.is_some() || video_active {
+            div()
+                .size(px(STOP))
+                .rounded(px(6.))
+                .bg(solid(if self.video_mode { video_red } else { foreground }))
         } else {
-            let release = if self.capturing { RELEASE_BUSY } else { RELEASE };
+            let busy = self.capturing || (self.video_mode && self.record_pending);
+            let release = if busy { RELEASE_BUSY } else { RELEASE };
+            let fill = if self.video_mode { video_red } else { foreground };
             div()
                 .size(px(release))
                 .rounded_full()
-                .bg(color(foreground, if ready { 1.0 } else { 0.4 }))
+                .bg(color(fill, if ready { 1.0 } else { 0.4 }))
         };
         let shutter = div()
             .id("shutter")
@@ -998,10 +1116,21 @@ impl Camera {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .child(div().id("release").child(disc).when(ready && self.countdown.is_none(), |disc| {
-                disc.group_active("shutter", |disc| disc.size(px(RELEASE_PRESSED)))
-            }))
-            .on_click(cx.listener(|this, _, _, cx| this.release(cx)));
+            .child(
+                div()
+                    .id("release")
+                    .child(disc)
+                    .when(ready && self.countdown.is_none() && !video_active, |disc| {
+                        disc.group_active("shutter", |disc| disc.size(px(RELEASE_PRESSED)))
+                    }),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.video_mode {
+                    this.record(cx);
+                } else {
+                    this.release(cx);
+                }
+            }));
         let turn = self.turn.map_or(0.0, |turn| decelerate(turn.progress(now)));
         let flip = self
             .round("flip", SIDE)

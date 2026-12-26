@@ -5,10 +5,12 @@
 //! and hears back through `Event`s.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use braun::client::{self, Info, Session};
 use braun::proto::{Reply, Request};
@@ -72,6 +74,16 @@ pub enum Command {
     /// Crop the middle `1 / zoom` of the frame, in the preview and the
     /// photos.
     Zoom(f32),
+    /// Start recording a video with braun's hardware encoder.
+    RecordStart,
+    /// Finish the recording.
+    RecordStop,
+    /// Set the rear torch on or off.
+    Torch(bool),
+    /// Ask portraitd for a dual-camera depth map, then reopen the camera.
+    Portrait,
+    /// The portrait depth request has finished and the camera may reopen.
+    PortraitDone,
 }
 
 pub enum Event {
@@ -87,6 +99,16 @@ pub enum Event {
     Saved(PathBuf, Instant),
     /// A photo failed; the camera goes on.
     PhotoFailed(String),
+    /// Recording has started.
+    Recording { width: u32, height: u32, fps: u32 },
+    /// The video was written to this path.
+    RecordSaved(PathBuf, u64, u64),
+    /// Recording failed, or could not start.
+    RecordFailed(String),
+    /// Portrait depth map was written to this path.
+    DepthSaved(PathBuf),
+    /// Portrait depth request failed.
+    DepthFailed(String),
     /// The camera failed, or braun did.
     Failed(String),
 }
@@ -154,6 +176,14 @@ struct Engine {
     stalled: bool,
     shots: HashMap<u32, Shot>,
     next_shot: u32,
+    recording: Option<Recording>,
+    portrait_busy: bool,
+}
+
+struct Recording {
+    path: PathBuf,
+    partial: PathBuf,
+    active: bool,
 }
 
 /// Runs the camera until the window goes away.
@@ -174,6 +204,8 @@ pub fn run(
         stalled: false,
         shots: HashMap::new(),
         next_shot: 1,
+        recording: None,
+        portrait_busy: false,
     };
     loop {
         engine.catch_up();
@@ -212,7 +244,7 @@ impl Engine {
     /// Connects to braun and opens the camera when they should be and are
     /// not, unless stalled.
     fn catch_up(&mut self) {
-        if self.stalled {
+        if self.stalled || self.portrait_busy {
             return;
         }
         if self.session.is_none() {
@@ -280,7 +312,84 @@ impl Engine {
                     let _ = self.events.send_blocking(Event::PhotoFailed(format!("saving the photo: {error}")));
                 }
             }
+            Command::RecordStart => {
+                if let Err(error) = self.record_start() {
+                    let _ = self.events.send_blocking(Event::RecordFailed(error));
+                }
+            }
+            Command::RecordStop => {
+                if self.recording.as_ref().is_some_and(|rec| rec.active) {
+                    self.send(&Request::RecordStop, &[]);
+                }
+            }
+            Command::Torch(on) => {
+                self.send(&Request::Torch(if on { 96 } else { 0 }), &[]);
+            }
+            Command::Portrait => self.portrait(),
+            Command::PortraitDone => {
+                self.portrait_busy = false;
+                self.stalled = false;
+            }
         }
+    }
+
+    fn record_start(&mut self) -> Result<(), String> {
+        if self.recording.is_some() {
+            return Err("already recording".into());
+        }
+        let path = capture_path("VID", "mp4").ok_or_else(|| "no home folder".to_string())?;
+        let folder = path.parent().ok_or_else(|| "no video folder".to_string())?;
+        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+        let partial = path.with_extension("mp4.partial");
+        let output = std::fs::File::create(&partial).map_err(|error| format!("saving the video: {error}"))?;
+        let request = Request::Record {
+            codec: braun::proto::VideoCodec::H264,
+            width: 0,
+            height: 0,
+            fps: 0,
+            bitrate_kbps: 0,
+        };
+        if !self.send(&request, &[output.as_fd()]) {
+            let _ = std::fs::remove_file(&partial);
+            return Err("the camera service stopped".into());
+        }
+        drop(output);
+        self.recording = Some(Recording { path, partial, active: false });
+        Ok(())
+    }
+
+    fn portrait(&mut self) {
+        if self.portrait_busy {
+            return;
+        }
+        // portraitd stops braun while it drives both sensors; close our
+        // session first so braun is not left with a client waiting on a dead
+        // socket, and reconnect once the depth map is back.
+        if let Some(session) = self.session.take() {
+            let _ = session.send(&Request::Close, &[]);
+        }
+        self.open = None;
+        self.portrait_busy = true;
+        let Some(path) = capture_path("DEPTH", "raw") else {
+            self.portrait_busy = false;
+            let _ = self.events.send_blocking(Event::DepthFailed("no home folder".into()));
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::Builder::new()
+            .name("portrait".into())
+            .spawn(move || {
+                let event = match depth_sidecar(&path) {
+                    Ok(()) => Event::DepthSaved(path),
+                    Err(error) => Event::DepthFailed(error),
+                };
+                let _ = events.send_blocking(event);
+            })
+            .map(drop)
+            .unwrap_or_else(|error| {
+                self.portrait_busy = false;
+                let _ = self.events.send_blocking(Event::DepthFailed(format!("portrait: {error}")));
+            });
     }
 
     /// Opens the photo's files and asks braun for it. While
@@ -290,7 +399,7 @@ impl Engine {
     /// (packed RAW10 as the sensor sends it) and `<name>.txt`.
     fn shoot(&mut self) -> std::io::Result<()> {
         let at = Instant::now();
-        let path = photo_path().ok_or_else(|| std::io::Error::other("no home folder"))?;
+        let path = capture_path("IMG", "jpg").ok_or_else(|| std::io::Error::other("no home folder"))?;
         let folder = path.parent().expect("a photo's folder").to_path_buf();
         std::fs::create_dir_all(&folder)?;
         let partial = path.with_extension("jpg.partial");
@@ -386,7 +495,36 @@ impl Engine {
                         let _ = self.events.send_blocking(Event::PhotoFailed(error));
                     }
                 }
+                Reply::Recording { width, height, fps, .. } => {
+                    if let Some(rec) = &mut self.recording {
+                        rec.active = true;
+                    }
+                    let _ = self.events.send_blocking(Event::Recording { width, height, fps });
+                }
+                Reply::Recorded { frames, bytes } => {
+                    let Some(rec) = self.recording.take() else {
+                        continue;
+                    };
+                    let event = match std::fs::rename(&rec.partial, &rec.path) {
+                        Ok(()) => Event::RecordSaved(rec.path, frames, bytes),
+                        Err(error) => Event::RecordFailed(format!("saving the video: {error}")),
+                    };
+                    let _ = self.events.send_blocking(event);
+                }
+                Reply::RecordFailed(error) => {
+                    if let Some(rec) = self.recording.take() {
+                        let _ = std::fs::remove_file(&rec.partial);
+                    }
+                    let _ = self.events.send_blocking(Event::RecordFailed(error));
+                }
             }
+        }
+    }
+
+    fn fail_recording(&mut self, error: &str) {
+        if let Some(rec) = self.recording.take() {
+            let _ = std::fs::remove_file(&rec.partial);
+            let _ = self.events.send_blocking(Event::RecordFailed(error.into()));
         }
     }
 
@@ -405,6 +543,7 @@ impl Engine {
         self.session = None;
         self.open = None;
         self.fail_shots(|_| true, &error);
+        self.fail_recording(&error);
         self.failed(error);
     }
 
@@ -414,15 +553,15 @@ impl Engine {
     }
 }
 
-/// `~/Pictures/Camera/IMG_<date>_<time>.jpg`, in local time.
-fn photo_path() -> Option<PathBuf> {
+/// `~/Pictures/Camera/<PREFIX>_<date>_<time>.<ext>`, in local time.
+fn capture_path(prefix: &str, ext: &str) -> Option<PathBuf> {
     let folder = crate::library::folder()?;
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     // SAFETY: localtime_r fills `tm` from `now`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&now, &mut tm) };
     let name = format!(
-        "IMG_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        "{prefix}_{:04}{:02}{:02}_{:02}{:02}{:02}",
         tm.tm_year + 1900,
         tm.tm_mon + 1,
         tm.tm_mday,
@@ -430,11 +569,53 @@ fn photo_path() -> Option<PathBuf> {
         tm.tm_min,
         tm.tm_sec
     );
-    let mut path = folder.join(format!("{name}.jpg"));
+    let mut path = folder.join(format!("{name}.{ext}"));
     let mut index = 1;
-    while path.exists() || path.with_extension("jpg.partial").exists() {
-        path = folder.join(format!("{name}_{index}.jpg"));
+    while path.exists() || path.with_extension(format!("{ext}.partial")).exists() {
+        path = folder.join(format!("{name}_{index}.{ext}"));
         index += 1;
     }
     Some(path)
+}
+
+/// Ask the root portrait sidecar for a 640x480 u16 disparity map and write it
+/// to `path`.
+fn depth_sidecar(path: &Path) -> Result<(), String> {
+    let mut stream = UnixStream::connect("/run/portraitd.sock").map_err(|error| format!("portraitd: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|error| error.to_string())?;
+    stream.write_all(b"DEPTH\n").map_err(|error| error.to_string())?;
+    let mut header = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).map_err(|error| error.to_string())?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        header.push(byte[0]);
+        if header.len() > 256 {
+            return Err("portraitd: long reply".into());
+        }
+    }
+    let line = String::from_utf8_lossy(&header);
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.first() != Some(&"OK") || parts.len() < 4 {
+        return Err(line.into_owned());
+    }
+    let width: u32 = parts[1].parse().map_err(|_| "portraitd: bad width".to_string())?;
+    let height: u32 = parts[2].parse().map_err(|_| "portraitd: bad height".to_string())?;
+    let bytes: usize = parts[3].parse().map_err(|_| "portraitd: bad size".to_string())?;
+    if width != 640 || height != 480 || bytes != 640 * 480 * 2 {
+        return Err(format!("portraitd: unexpected map {width}x{height} {bytes}B"));
+    }
+    let mut data = vec![0u8; bytes];
+    stream.read_exact(&mut data).map_err(|error| error.to_string())?;
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    }
+    let partial = path.with_extension("raw.partial");
+    std::fs::write(&partial, &data).map_err(|error| error.to_string())?;
+    std::fs::rename(&partial, path).map_err(|error| error.to_string())?;
+    Ok(())
 }

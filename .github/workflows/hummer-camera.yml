@@ -26,7 +26,8 @@ jobs:
       - name: Check out phonewave beside it
         uses: actions/checkout@v4
         with:
-          repository: denialwm/phonewave
+          repository: Dry-Earth/phonewave
+          ref: hummer-camera-build
           path: work/phonewave
 
       - name: Install build dependencies
