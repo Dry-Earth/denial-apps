@@ -1,0 +1,65 @@
+name: hummer-camera
+
+on:
+  push:
+    branches:
+      - hummer-camera
+      - 'hummer-camera-*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Check out denial-apps
+        uses: actions/checkout@v4
+        with:
+          path: work/denial-apps
+
+      - name: Check out gpui beside it
+        uses: actions/checkout@v4
+        with:
+          repository: denialwm/gpui
+          path: work/gpui
+
+      - name: Check out phonewave (hummer braun) beside it
+        uses: actions/checkout@v4
+        with:
+          repository: Dry-Earth/phonewave
+          ref: hummer
+          path: work/phonewave
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev libfontconfig1-dev libfreetype-dev \
+            libasound2-dev libpipewire-0.3-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libgbm-dev libdrm-dev libudev-dev
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: work/denial-apps -> target
+
+      - name: Build the camera app
+        working-directory: work/denial-apps
+        run: |
+          cargo build --release --locked -p camera
+          file target/release/camera
+          ls -l target/release/camera
+
+      - name: Upload the camera binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: denial-camera-hummer
+          path: work/denial-apps/target/release/camera
