@@ -58,6 +58,10 @@ const ZOOM_TINT: f32 = 0.35;
 const ZOOMS: [f32; 2] = [1.0, 2.0];
 /// The timer's choices, seconds; 0 is off.
 const TIMERS: [u32; 3] = [0, 3, 10];
+/// Pro mode's manual shutter times, milliseconds.
+const PRO_EXPOSURE_MS: [f32; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 33.0, 66.0, 125.0];
+/// Pro mode's manual analogue gains, shown as ISO 100..1600.
+const PRO_GAIN: [f32; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 /// The last photo grows from this part of its size when a photo is saved.
 const ARRIVAL_FROM: f32 = 0.5;
 /// The focus mark: it lands this much larger and settles.
@@ -141,6 +145,13 @@ pub struct Camera {
     torch: bool,
     /// portraitd is computing a dual-camera depth map.
     portrait_busy: bool,
+    /// Portrait depth blur preview is active.
+    portrait_blur: bool,
+    /// Pro mode shows manual exposure/gain controls.
+    pro_mode: bool,
+    pro_manual: bool,
+    pro_exposure_idx: usize,
+    pro_gain_idx: usize,
     /// Seconds the timer waits; 0 is off.
     timer: u32,
     /// When the timer takes the photo.
@@ -246,6 +257,11 @@ impl Camera {
             record_pending: false,
             torch: false,
             portrait_busy: false,
+            portrait_blur: false,
+            pro_mode: false,
+            pro_manual: false,
+            pro_exposure_idx: 4,
+            pro_gain_idx: 0,
             timer: 0,
             countdown: None,
             _countdown: None,
@@ -470,6 +486,9 @@ impl Camera {
                 self.camera = Some(id);
                 self.aspect = aspect;
                 self.lens = lens;
+                if self.pro_mode && self.pro_manual {
+                    self.send_pro_exposure();
+                }
             }
             Event::Preview(image) => {
                 if let Some(old) = self.preview.replace(image) {
@@ -522,15 +541,17 @@ impl Camera {
             }
             Event::DepthSaved(_) => {
                 self.portrait_busy = false;
+                self.portrait_blur = true;
                 self.state = State::Opening;
-                self.note(tr("Depth saved").to_string());
-                let _ = self.commands.try_send(Command::PortraitDone);
+                self.note(tr("Portrait ready").to_string());
+                let _ = self.commands.try_send(Command::PortraitDone(true));
             }
             Event::DepthFailed(error) => {
                 self.portrait_busy = false;
+                self.portrait_blur = false;
                 self.state = State::Opening;
                 self.note(fill("Portrait: {error}", &[("error", &error)]));
-                let _ = self.commands.try_send(Command::PortraitDone);
+                let _ = self.commands.try_send(Command::PortraitDone(false));
             }
             Event::Failed(error) => {
                 self.recording = false;
@@ -725,11 +746,73 @@ impl Camera {
         if self.portrait_busy || self.recording || self.record_pending || self.capturing {
             return;
         }
+        if self.portrait_blur {
+            if self.commands.try_send(Command::PortraitBlur(false)).is_ok() {
+                self.portrait_blur = false;
+                self.note(tr("Portrait off").to_string());
+                cx.notify();
+            }
+            return;
+        }
         if self.commands.try_send(Command::Portrait).is_ok() {
             self.portrait_busy = true;
             self.torch = false;
             self.state = State::Opening;
             self.note(tr("Portrait depth...").to_string());
+            cx.notify();
+        }
+    }
+
+    fn send_pro_exposure(&self) {
+        let exposure_us = PRO_EXPOSURE_MS[self.pro_exposure_idx] * 1000.0;
+        let gain = PRO_GAIN[self.pro_gain_idx];
+        let _ = self.commands.try_send(Command::Exposure(Some((exposure_us, gain))));
+    }
+
+    fn pro_toggle(&mut self, cx: &mut Context<Self>) {
+        if self.recording || self.record_pending || self.portrait_busy || self.capturing {
+            return;
+        }
+        self.pro_mode = !self.pro_mode;
+        if self.pro_mode {
+            self.video_mode = false;
+        } else if self.pro_manual {
+            self.pro_manual = false;
+            let _ = self.commands.try_send(Command::Exposure(None));
+        }
+        cx.notify();
+    }
+
+    fn pro_adjust_exposure(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.pro_mode {
+            return;
+        }
+        let next = (self.pro_exposure_idx as isize + delta).clamp(0, PRO_EXPOSURE_MS.len() as isize - 1) as usize;
+        if next != self.pro_exposure_idx {
+            self.pro_exposure_idx = next;
+            self.pro_manual = true;
+            self.send_pro_exposure();
+            cx.notify();
+        }
+    }
+
+    fn pro_adjust_gain(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.pro_mode {
+            return;
+        }
+        let next = (self.pro_gain_idx as isize + delta).clamp(0, PRO_GAIN.len() as isize - 1) as usize;
+        if next != self.pro_gain_idx {
+            self.pro_gain_idx = next;
+            self.pro_manual = true;
+            self.send_pro_exposure();
+            cx.notify();
+        }
+    }
+
+    fn pro_auto(&mut self, cx: &mut Context<Self>) {
+        if self.pro_manual {
+            self.pro_manual = false;
+            let _ = self.commands.try_send(Command::Exposure(None));
             cx.notify();
         }
     }
@@ -892,6 +975,13 @@ impl Camera {
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.recording && !this.record_pending && !this.portrait_busy {
                     this.video_mode = !this.video_mode;
+                    if this.video_mode && this.pro_mode {
+                        this.pro_mode = false;
+                        if this.pro_manual {
+                            this.pro_manual = false;
+                            let _ = this.commands.try_send(Command::Exposure(None));
+                        }
+                    }
                     cx.notify();
                 }
             }));
@@ -899,8 +989,17 @@ impl Camera {
             .child(icon(Icon::Sun, px(20.), tint(self.torch)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_torch(cx)));
         let portrait = button("portrait")
-            .child(icon(Icon::Person, px(20.), tint(self.portrait_busy)))
+            .child(icon(Icon::Person, px(20.), tint(self.portrait_blur || self.portrait_busy)))
             .on_click(cx.listener(|this, _, _, cx| this.portrait(cx)));
+        let pro = button("pro")
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tint(self.pro_mode))
+                    .child(tr("Pro").to_string()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.pro_toggle(cx)));
         div()
             .absolute()
             .top(px(top))
@@ -921,7 +1020,8 @@ impl Camera {
                     .child(grid)
                     .child(video)
                     .when(self.facing == Facing::Back, |bar| bar.child(torch))
-                    .child(portrait),
+                    .when(self.facing == Facing::Back, |bar| bar.child(portrait))
+                    .when(self.facing == Facing::Back, |bar| bar.child(pro)),
             )
     }
 
@@ -1010,7 +1110,124 @@ impl Camera {
                     .child(message),
             )
         }));
+        if self.pro_mode && matches!(self.state, State::Live) {
+            area = area.child(self.pro_panel(cx));
+        }
         area.child(self.lens_buttons(cx))
+    }
+
+    /// Pro mode's manual exposure and gain controls, floating over the
+    /// bottom of the preview above the lenses.
+    fn pro_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = &self.look;
+        let foreground = look.palette.foreground;
+        let pressed = solid(look.palette.control);
+        let button = |id: &'static str, icon: Icon| {
+            div()
+                .id(id)
+                .flex_none()
+                .size(px(30.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .active(move |button| button.bg(pressed))
+                .child(icon(icon, px(16.), solid(foreground)))
+        };
+        let auto_color = if self.pro_manual { foreground } else { look.accent };
+        let auto = div()
+            .id("pro-auto")
+            .flex_none()
+            .h(px(30.))
+            .px(px(10.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(solid(auto_color))
+            .active(move |button| button.bg(pressed))
+            .child(tr("Auto").to_string())
+            .on_click(cx.listener(|this, _, _, cx| this.pro_auto(cx)));
+        let exp_minus = button("pro-exp-minus", Icon::Minus)
+            .on_click(cx.listener(|this, _, _, cx| this.pro_adjust_exposure(-1, cx)));
+        let exp_plus = button("pro-exp-plus", Icon::Plus)
+            .on_click(cx.listener(|this, _, _, cx| this.pro_adjust_exposure(1, cx)));
+        let gain_minus = button("pro-gain-minus", Icon::Minus)
+            .on_click(cx.listener(|this, _, _, cx| this.pro_adjust_gain(-1, cx)));
+        let gain_plus = button("pro-gain-plus", Icon::Plus)
+            .on_click(cx.listener(|this, _, _, cx| this.pro_adjust_gain(1, cx)));
+        let exposure = PRO_EXPOSURE_MS[self.pro_exposure_idx];
+        let gain = PRO_GAIN[self.pro_gain_idx];
+        let row = || {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .h(px(32.))
+        };
+        let label = |text: String| {
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(foreground, 0.8))
+                .child(text)
+        };
+        let value = |text: String| {
+            div()
+                .min_w(px(64.))
+                .flex()
+                .justify_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(solid(foreground))
+                .child(text)
+        };
+        div()
+            .occlude()
+            .absolute()
+            .left(px(10.))
+            .right(px(10.))
+            .bottom(px(58.))
+            .p(px(8.))
+            .rounded(px(look.group_radius()))
+            .bg(color(look.palette.glass, 0.6))
+            .backdrop_blur(px(floating::BACKDROP_BLUR))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                row()
+                    .child(label(tr("Shutter").to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(exp_minus)
+                            .child(value(format!("{exposure:.0} ms")))
+                            .child(exp_plus),
+                    )
+                    .child(auto),
+            )
+            .child(
+                row()
+                    .child(label(tr("ISO").to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(gain_minus)
+                            .child(value(format!("{}", (gain * 100.0).round() as u32)))
+                            .child(gain_plus),
+                    )
+                    .child(div().min_w(px(40.))),
+            )
     }
 
     /// The lenses on the preview, on glass over the picture: .6, 1 and 2

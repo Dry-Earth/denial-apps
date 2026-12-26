@@ -16,6 +16,12 @@ pub static CHINESE: &[(&str, &str)] = &[
     ("Portrait depth...", "正在获取景深..."),
     ("Depth saved", "景深已保存"),
     ("Portrait: {error}", "人像：{error}"),
+    ("Portrait ready", "人像虚化已开启"),
+    ("Portrait off", "人像虚化已关闭"),
+    ("Pro", "专业"),
+    ("Auto", "自动"),
+    ("Shutter", "快门"),
+    ("ISO", "ISO"),
     // The gallery.
     ("Photos", "照片"),
     ("Photo", "照片"),

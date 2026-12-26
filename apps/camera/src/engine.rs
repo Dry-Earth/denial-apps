@@ -83,7 +83,11 @@ pub enum Command {
     /// Ask portraitd for a dual-camera depth map, then reopen the camera.
     Portrait,
     /// The portrait depth request has finished and the camera may reopen.
-    PortraitDone,
+    PortraitDone(bool),
+    /// Turn the portrait depth blur preview on or off.
+    PortraitBlur(bool),
+    /// Manual exposure as `(exposure_us, analogue_gain)`, or `None` for auto.
+    Exposure(Option<(f32, f32)>),
 }
 
 pub enum Event {
@@ -178,12 +182,23 @@ struct Engine {
     next_shot: u32,
     recording: Option<Recording>,
     portrait_busy: bool,
+    portrait_blur: bool,
+    depth: Option<Arc<DepthMap>>,
+    last_depth: Option<PathBuf>,
 }
 
 struct Recording {
     path: PathBuf,
     partial: PathBuf,
     active: bool,
+}
+
+struct DepthMap {
+    width: usize,
+    height: usize,
+    data: Vec<u16>,
+    lo: f32,
+    hi: f32,
 }
 
 /// Runs the camera until the window goes away.
@@ -206,6 +221,9 @@ pub fn run(
         next_shot: 1,
         recording: None,
         portrait_busy: false,
+        portrait_blur: false,
+        depth: None,
+        last_depth: None,
     };
     loop {
         engine.catch_up();
@@ -289,6 +307,10 @@ impl Engine {
         self.stalled = false;
         match command {
             Command::Open(id) => {
+                if self.wanted.as_deref() != Some(id.as_str()) {
+                    self.portrait_blur = false;
+                    self.depth = None;
+                }
                 self.wanted = Some(id);
                 if self.shown && self.session.is_some() {
                     self.open_wanted();
@@ -326,9 +348,25 @@ impl Engine {
                 self.send(&Request::Torch(if on { 96 } else { 0 }), &[]);
             }
             Command::Portrait => self.portrait(),
-            Command::PortraitDone => {
+            Command::PortraitDone(ok) => {
                 self.portrait_busy = false;
                 self.stalled = false;
+                if ok {
+                    if let Some(path) = self.last_depth.take()
+                        && let Ok(depth) = load_depth(&path)
+                    {
+                        self.depth = Some(Arc::new(depth));
+                        self.portrait_blur = true;
+                    }
+                } else {
+                    self.last_depth = None;
+                }
+            }
+            Command::PortraitBlur(on) => {
+                self.portrait_blur = on && self.depth.is_some();
+            }
+            Command::Exposure(setting) => {
+                self.send(&Request::Exposure(setting), &[]);
             }
         }
     }
@@ -375,6 +413,7 @@ impl Engine {
             let _ = self.events.send_blocking(Event::DepthFailed("no home folder".into()));
             return;
         };
+        self.last_depth = Some(path.clone());
         let events = self.events.clone();
         std::thread::Builder::new()
             .name("portrait".into())
@@ -432,6 +471,11 @@ impl Engine {
 
     fn replies(&mut self) {
         loop {
+            let depth = if self.portrait_blur {
+                self.depth.clone()
+            } else {
+                None
+            };
             let Some(session) = &mut self.session else {
                 return;
             };
@@ -455,10 +499,14 @@ impl Engine {
                         self.send(&Request::Release(slot), &[]);
                         continue;
                     }
+                    let blur_depth = depth.clone();
                     let pixels = session.frame(slot, width, height).map(|src| {
                         let mut buf = self.recycle.try_recv().unwrap_or_default();
                         buf.clear();
                         buf.extend_from_slice(src);
+                        if let Some(depth) = &blur_depth {
+                            portrait_blur(&mut buf, width as usize, height as usize, depth);
+                        }
                         buf
                     });
                     self.send(&Request::Release(slot), &[]);
@@ -618,4 +666,150 @@ fn depth_sidecar(path: &Path) -> Result<(), String> {
     std::fs::write(&partial, &data).map_err(|error| error.to_string())?;
     std::fs::rename(&partial, path).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn load_depth(path: &Path) -> std::io::Result<DepthMap> {
+    let bytes = std::fs::read(path)?;
+    let width = 640usize;
+    let height = 480usize;
+    if bytes.len() < width * height * 2 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "short depth map"));
+    }
+    let mut data = Vec::with_capacity(width * height);
+    let mut hist = [0u32; 64];
+    for chunk in bytes.chunks_exact(2).take(width * height) {
+        let value = u16::from_le_bytes([chunk[0], chunk[1]]);
+        data.push(value);
+        hist[((value & 0x3ff) / 16).min(63) as usize] += 1;
+    }
+    let total: u32 = hist.iter().sum();
+    let target = total * 85 / 100;
+    let mut acc = 0u32;
+    let mut p85 = 0.0f32;
+    for (d, &count) in hist.iter().enumerate() {
+        acc += count;
+        if acc >= target {
+            p85 = d as f32 + 1.0;
+            break;
+        }
+    }
+    let hi = p85.max(2.0);
+    let lo = (hi * 0.55).min(hi - 0.25);
+    Ok(DepthMap {
+        width,
+        height,
+        data,
+        lo,
+        hi,
+    })
+}
+
+/// Blur the preview background using the sidecar disparity map: near pixels
+/// (high disparity) stay sharp, far pixels are blended with a box blur.
+fn portrait_blur(buf: &mut [u8], width: usize, height: usize, depth: &DepthMap) {
+    if width < 2 || height < 2 || buf.len() < width * height * 4 {
+        return;
+    }
+    let radius = (width.max(height) / 72).clamp(4, 32);
+    let mut blurred = vec![0u8; width * height * 4];
+    box_blur_bgra(buf, &mut blurred, width, height, radius);
+    let dw = depth.width as f32;
+    let dh = depth.height as f32;
+    let landscape = width > height;
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = if landscape {
+                (
+                    x as f32 * dw / width as f32,
+                    y as f32 * dh / height as f32,
+                )
+            } else {
+                // braun rotates the landscape sensor frame 90 degrees clockwise.
+                (
+                    y as f32 * dw / height as f32,
+                    (width as f32 - 1.0 - x as f32) * dh / width as f32,
+                )
+            };
+            let ix = (dx as isize).clamp(0, depth.width as isize - 1) as usize;
+            let iy = (dy as isize).clamp(0, depth.height as isize - 1) as usize;
+            let value = depth.data[iy * depth.width + ix] & 0x3ff;
+            let disp = value as f32 / 16.0;
+            let mut a = ((disp - depth.lo) / (depth.hi - depth.lo).max(0.001)).clamp(0.0, 1.0);
+            a = a * a * (3.0 - 2.0 * a);
+            let at = (y * width + x) * 4;
+            for channel in 0..3 {
+                let sharp = buf[at + channel] as f32;
+                let soft = blurred[at + channel] as f32;
+                buf[at + channel] = (sharp * a + soft * (1.0 - a) + 0.5) as u8;
+            }
+            buf[at + 3] = 255;
+        }
+    }
+}
+
+fn box_blur_bgra(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
+    let mut tmp = vec![0u8; src.len()];
+    let mut add = [0u32; 4];
+    let mut sub = [0u32; 4];
+    // Horizontal pass.
+    for y in 0..height {
+        let row = y * width;
+        let mut left = 0usize;
+        let mut right = 0usize;
+        let mut sum = [0u32; 4];
+        for x in 0..width {
+            let want_right = (x + radius + 1).min(width);
+            while right < want_right {
+                let at = (row + right) * 4;
+                for c in 0..4 {
+                    sum[c] += src[at + c] as u32;
+                }
+                right += 1;
+            }
+            let want_left = x.saturating_sub(radius);
+            while left < want_left {
+                let at = (row + left) * 4;
+                for c in 0..4 {
+                    sum[c] -= src[at + c] as u32;
+                }
+                left += 1;
+            }
+            let count = (right - left).max(1) as u32;
+            let at = (row + x) * 4;
+            for c in 0..4 {
+                tmp[at + c] = (sum[c] / count) as u8;
+            }
+        }
+    }
+    // Vertical pass.
+    for x in 0..width {
+        let mut top = 0usize;
+        let mut bottom = 0usize;
+        let mut sum = [0u32; 4];
+        for y in 0..height {
+            let want_bottom = (y + radius + 1).min(height);
+            while bottom < want_bottom {
+                let at = (bottom * width + x) * 4;
+                for c in 0..4 {
+                    sum[c] += tmp[at + c] as u32;
+                }
+                bottom += 1;
+            }
+            let want_top = y.saturating_sub(radius);
+            while top < want_top {
+                let at = (top * width + x) * 4;
+                for c in 0..4 {
+                    sum[c] -= tmp[at + c] as u32;
+                }
+                top += 1;
+            }
+            let count = (bottom - top).max(1) as u32;
+            let at = (y * width + x) * 4;
+            for c in 0..4 {
+                dst[at + c] = (sum[c] / count) as u8;
+            }
+        }
+    }
+    let _ = add;
+    let _ = sub;
 }
