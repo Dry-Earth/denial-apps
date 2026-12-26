@@ -1122,7 +1122,7 @@ impl Camera {
         let look = &self.look;
         let foreground = look.palette.foreground;
         let pressed = solid(look.palette.control);
-        let button = |id: &'static str, icon: Icon| {
+        let button = |id: &'static str, glyph: Icon| {
             div()
                 .id(id)
                 .flex_none()
@@ -1133,7 +1133,7 @@ impl Camera {
                 .justify_center()
                 .cursor_pointer()
                 .active(move |button| button.bg(pressed))
-                .child(icon(icon, px(16.), solid(foreground)))
+                .child(icon(glyph, px(16.), solid(foreground)))
         };
         let auto_color = if self.pro_manual { foreground } else { look.accent };
         let auto = div()

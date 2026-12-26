@@ -749,8 +749,6 @@ fn portrait_blur(buf: &mut [u8], width: usize, height: usize, depth: &DepthMap) 
 
 fn box_blur_bgra(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
     let mut tmp = vec![0u8; src.len()];
-    let mut add = [0u32; 4];
-    let mut sub = [0u32; 4];
     // Horizontal pass.
     for y in 0..height {
         let row = y * width;
@@ -810,6 +808,4 @@ fn box_blur_bgra(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius
             }
         }
     }
-    let _ = add;
-    let _ = sub;
 }
