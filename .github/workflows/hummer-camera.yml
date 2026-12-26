@@ -23,11 +23,10 @@ jobs:
           repository: denialwm/gpui
           path: work/gpui
 
-      - name: Check out phonewave (hummer braun) beside it
+      - name: Check out phonewave beside it
         uses: actions/checkout@v4
         with:
-          repository: Dry-Earth/phonewave
-          ref: hummer
+          repository: denialwm/phonewave
           path: work/phonewave
 
       - name: Install build dependencies
