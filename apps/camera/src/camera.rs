@@ -49,8 +49,6 @@ const STOP: f32 = 26.0;
 const SIDE: f32 = 52.0;
 const SIDE_RADIUS: f32 = 12.0;
 const ICON: f32 = 24.0;
-/// Room under the preview for a chip above the shutter.
-const CHIP_ROOM: f32 = 30.0;
 /// The lens buttons on the preview, and their glass.
 const ZOOM: f32 = 38.0;
 const ZOOM_TINT: f32 = 0.35;
@@ -91,6 +89,15 @@ enum Screen {
     Camera,
     Viewer,
     Grid,
+}
+
+/// The camera modes along the bottom of the iPhone-style camera screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Photo,
+    Video,
+    Portrait,
+    Pro,
 }
 
 /// Where the gallery was when the phone locked, for the unlock.
@@ -742,43 +749,80 @@ impl Camera {
         }
     }
 
-    fn portrait(&mut self, cx: &mut Context<Self>) {
-        if self.portrait_busy || self.recording || self.record_pending || self.capturing {
-            return;
-        }
-        if self.portrait_blur {
-            if self.commands.try_send(Command::PortraitBlur(false)).is_ok() {
-                self.portrait_blur = false;
-                self.note(tr("Portrait off").to_string());
-                cx.notify();
-            }
-            return;
-        }
-        if self.commands.try_send(Command::Portrait).is_ok() {
-            self.portrait_busy = true;
-            self.torch = false;
-            self.state = State::Opening;
-            self.note(tr("Portrait depth...").to_string());
-            cx.notify();
-        }
-    }
-
     fn send_pro_exposure(&self) {
         let exposure_us = PRO_EXPOSURE_MS[self.pro_exposure_idx] * 1000.0;
         let gain = PRO_GAIN[self.pro_gain_idx];
         let _ = self.commands.try_send(Command::Exposure(Some((exposure_us, gain))));
     }
 
-    fn pro_toggle(&mut self, cx: &mut Context<Self>) {
-        if self.recording || self.record_pending || self.portrait_busy || self.capturing {
-            return;
-        }
-        self.pro_mode = !self.pro_mode;
+    fn mode(&self) -> Mode {
         if self.pro_mode {
-            self.video_mode = false;
-        } else if self.pro_manual {
+            Mode::Pro
+        } else if self.video_mode {
+            Mode::Video
+        } else if self.portrait_blur || self.portrait_busy {
+            Mode::Portrait
+        } else {
+            Mode::Photo
+        }
+    }
+
+    /// Leaves Pro mode and returns exposure to auto.
+    fn leave_pro(&mut self) {
+        self.pro_mode = false;
+        if self.pro_manual {
             self.pro_manual = false;
             let _ = self.commands.try_send(Command::Exposure(None));
+        }
+    }
+
+    /// Selects one of the bottom mode labels. Video, Portrait and Pro are
+    /// mutually exclusive; leaving Portrait turns its blur off.
+    fn select_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.capturing || self.recording || self.record_pending || self.portrait_busy || self.countdown.is_some() {
+            return;
+        }
+        if self.mode() == mode {
+            return;
+        }
+        match mode {
+            Mode::Photo => {
+                self.leave_pro();
+                self.video_mode = false;
+                if self.portrait_blur && self.commands.try_send(Command::PortraitBlur(false)).is_ok() {
+                    self.portrait_blur = false;
+                    self.state = State::Opening;
+                    self.note(tr("Portrait off").to_string());
+                }
+            }
+            Mode::Video => {
+                self.leave_pro();
+                if self.portrait_blur && self.commands.try_send(Command::PortraitBlur(false)).is_ok() {
+                    self.portrait_blur = false;
+                    self.state = State::Opening;
+                }
+                self.video_mode = true;
+            }
+            Mode::Portrait => {
+                self.leave_pro();
+                self.video_mode = false;
+                if !self.portrait_blur {
+                    if self.commands.try_send(Command::Portrait).is_ok() {
+                        self.portrait_busy = true;
+                        self.torch = false;
+                        self.state = State::Opening;
+                        self.note(tr("Portrait depth...").to_string());
+                    }
+                }
+            }
+            Mode::Pro => {
+                self.video_mode = false;
+                if self.portrait_blur && self.commands.try_send(Command::PortraitBlur(false)).is_ok() {
+                    self.portrait_blur = false;
+                    self.state = State::Opening;
+                }
+                self.pro_mode = true;
+            }
         }
         cx.notify();
     }
@@ -877,22 +921,18 @@ impl Camera {
         }
     }
 
-    /// The preview's place: centred in the window, as wide as the window
-    /// allows, in the camera's upright aspect, leaving room for the top
-    /// pill above and the controls below.
-    fn preview_bounds(&self, width: f32, height: f32) -> (f32, f32, f32, f32) {
-        let aspect = self.aspect;
-        let above = self.status_top + 2.0 * INSET + BAR;
-        let below = GESTURE_INSET + (SHUTTER + 2.0 * CHIP_ROOM);
-        let room = (height - above - below).max(0.0);
-        let mut preview_width = width - 2.0 * INSET;
-        let mut preview_height = preview_width * aspect;
-        if preview_height > room {
-            preview_height = room;
-            preview_width = preview_height / aspect;
-        }
-        let top = ((height - preview_height) / 2.0).clamp(above, (height - below - preview_height).max(above));
-        ((width - preview_width) / 2.0, top, preview_width, preview_height)
+    /// The upright frame inside a full-screen preview drawn with
+    /// `ObjectFit::Cover`: the image fills the window and crops the overflow
+    /// symmetrically. Used to map taps to the sensor and to draw the grid.
+    fn cover_rect(&self, width: f32, height: f32) -> (f32, f32, f32, f32) {
+        let aspect = self.aspect.max(0.01);
+        let screen_aspect = (height / width.max(1.0)).max(0.01);
+        let (w, h) = if aspect > screen_aspect {
+            (width, width * aspect)
+        } else {
+            (height / aspect, height)
+        };
+        ((width - w) / 2.0, (height - h) / 2.0, w, h)
     }
 
     fn animating(&self, now: Instant) -> bool {
@@ -927,8 +967,12 @@ impl Camera {
             .active(move |control| control.bg(pressed))
     }
 
+    /// The floating top row over the full-screen preview: torch on the left,
+    /// the timer and grid in a glass pill on the right.
     fn top_bar(&self, top: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let look = &self.look;
+        let glass = color(look.palette.glass, 0.38);
+        let blur = px(floating::BACKDROP_BLUR);
         let tint = |on: bool| solid(if on { look.accent } else { look.palette.foreground });
         let pressed = solid(look.palette.control);
         let button = |id: &'static str| {
@@ -970,86 +1014,69 @@ impl Camera {
                 this.grid = !this.grid;
                 cx.notify();
             }));
-        let video = button("video")
-            .child(icon(Icon::Video, px(20.), tint(self.video_mode)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                if !this.recording && !this.record_pending && !this.portrait_busy {
-                    this.video_mode = !this.video_mode;
-                    if this.video_mode && this.pro_mode {
-                        this.pro_mode = false;
-                        if this.pro_manual {
-                            this.pro_manual = false;
-                            let _ = this.commands.try_send(Command::Exposure(None));
-                        }
-                    }
-                    cx.notify();
-                }
-            }));
-        let torch = button("torch")
+        let torch = div()
+            .id("torch")
+            .occlude()
+            .size(px(BAR))
+            .rounded_full()
+            .bg(glass)
+            .backdrop_blur(blur)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .active(move |button| button.bg(pressed))
             .child(icon(Icon::Sun, px(20.), tint(self.torch)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_torch(cx)));
-        let portrait = button("portrait")
-            .child(icon(Icon::Person, px(20.), tint(self.portrait_blur || self.portrait_busy)))
-            .on_click(cx.listener(|this, _, _, cx| this.portrait(cx)));
-        let pro = button("pro")
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tint(self.pro_mode))
-                    .child(tr("Pro").to_string()),
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.pro_toggle(cx)));
+        let torch_slot = if self.facing == Facing::Back { Some(torch) } else { None };
         div()
             .absolute()
             .top(px(top))
-            .left_0()
-            .right_0()
+            .left(px(INSET))
+            .right(px(INSET))
             .h(px(BAR))
             .flex()
-            .justify_center()
+            .items_center()
+            .justify_between()
+            .child(div().size(px(BAR)).children(torch_slot))
             .child(
-                island(look)
+                div()
+                    .occlude()
                     .h_full()
                     .rounded_full()
+                    .bg(glass)
+                    .backdrop_blur(blur)
                     .p(px(2.))
                     .flex()
                     .items_center()
                     .gap(px(2.))
                     .child(timer)
-                    .child(grid)
-                    .child(video)
-                    .when(self.facing == Facing::Back, |bar| bar.child(torch))
-                    .when(self.facing == Facing::Back, |bar| bar.child(portrait))
-                    .when(self.facing == Facing::Back, |bar| bar.child(pro)),
+                    .child(grid),
             )
     }
 
-    fn preview(&self, bounds: (f32, f32, f32, f32), now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
-        let (left, top, width, height) = bounds;
+    /// The full-screen preview behind every control. It is drawn with
+    /// `ObjectFit::Cover`; taps are mapped through the same centred cover
+    /// rectangle as the grid and focus mark.
+    fn preview(&self, width: f32, height: f32, now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
+        let (ix, iy, iw, ih) = self.cover_rect(width, height);
         let look = &self.look;
-        // GPUI clips to rectangles: everything inside takes the radius too.
-        let radius = px(look.group_radius());
-        let layer = || div().absolute().inset_0().rounded(radius);
+        let layer = || div().absolute().inset_0();
         let mut area = div()
             .id("preview")
             .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(width))
-            .h(px(height))
-            .rounded(radius)
+            .inset_0()
             .bg(solid(look.palette.canvas))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 let at = event.position();
-                let x = (f32::from(at.x) - left) / width;
-                let y = (f32::from(at.y) - top) / height;
+                let x = (f32::from(at.x) - ix) / iw.max(1.0);
+                let y = (f32::from(at.y) - iy) / ih.max(1.0);
                 this.focus_at(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), cx);
             }));
         if let Some(image) = &self.preview
             && !matches!(self.state, State::Failed(_))
         {
-            area = area.child(img(image.clone()).size_full().rounded(radius).object_fit(ObjectFit::Cover));
+            area = area.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover));
             if matches!(self.state, State::Opening) {
                 area = area.child(
                     layer()
@@ -1058,12 +1085,21 @@ impl Camera {
                 );
             }
         }
+        // Soft scrims top and bottom keep white controls readable over a
+        // bright scene; each strip is translucent black so the preview stays
+        // visible beneath.
+        area = area
+            .child(div().absolute().top_0().left_0().right_0().h(px(150.)).bg(color(0x000000, 0.08)))
+            .child(div().absolute().top_0().left_0().right_0().h(px(96.)).bg(color(0x000000, 0.12)))
+            .child(div().absolute().bottom_0().left_0().right_0().h(px(420.)).bg(color(0x000000, 0.08)))
+            .child(div().absolute().bottom_0().left_0().right_0().h(px(280.)).bg(color(0x000000, 0.10)))
+            .child(div().absolute().bottom_0().left_0().right_0().h(px(160.)).bg(color(0x000000, 0.12)));
         if self.grid {
             let line = || div().absolute().bg(color(0xffffff, GRID_ALPHA));
             for third in [1.0 / 3.0, 2.0 / 3.0] {
                 area = area
-                    .child(line().top(px(height * third)).left_0().right_0().h(px(1.)))
-                    .child(line().left(px(width * third)).top_0().bottom_0().w(px(1.)));
+                    .child(line().top(px(iy + ih * third)).left(px(ix)).w(px(iw)).h(px(1.)))
+                    .child(line().left(px(ix + iw * third)).top(px(iy)).h(px(ih)).w(px(1.)));
             }
         }
         if let Some(flash) = self.flash.filter(|flash| flash.running(now)) {
@@ -1077,8 +1113,8 @@ impl Camera {
             area = area.child(
                 div()
                     .absolute()
-                    .left(px(mark.x * width - size / 2.0))
-                    .top(px(mark.y * height - size / 2.0))
+                    .left(px(ix + mark.x * iw - size / 2.0))
+                    .top(px(iy + mark.y * ih - size / 2.0))
                     .size(px(size))
                     .rounded_full()
                     .border(px(1.5))
@@ -1110,10 +1146,7 @@ impl Camera {
                     .child(message),
             )
         }));
-        if self.pro_mode && matches!(self.state, State::Live) {
-            area = area.child(self.pro_panel(cx));
-        }
-        area.child(self.lens_buttons(cx))
+        area
     }
 
     /// Pro mode's manual exposure and gain controls, floating over the
@@ -1189,13 +1222,10 @@ impl Camera {
         };
         div()
             .occlude()
-            .absolute()
-            .left(px(10.))
-            .right(px(10.))
-            .bottom(px(58.))
+            .w_full()
             .p(px(8.))
             .rounded(px(look.group_radius()))
-            .bg(color(look.palette.glass, 0.6))
+            .bg(color(look.palette.glass, 0.55))
             .backdrop_blur(px(floating::BACKDROP_BLUR))
             .flex()
             .flex_col()
@@ -1257,28 +1287,58 @@ impl Camera {
                 }))
         });
         div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom(px(12.))
+            .occlude()
+            .p(px(3.))
+            .gap(px(4.))
             .flex()
-            .justify_center()
-            .child(
-                div()
-                    .occlude()
-                    .p(px(3.))
-                    .gap(px(4.))
-                    .flex()
-                    .rounded_full()
-                    .backdrop_blur(px(floating::BACKDROP_BLUR))
-                    .bg(color(look.palette.glass, ZOOM_TINT))
-                    .children(buttons),
-            )
+            .rounded_full()
+            .backdrop_blur(px(floating::BACKDROP_BLUR))
+            .bg(color(look.palette.glass, ZOOM_TINT))
+            .children(buttons)
     }
 
-    /// The last photo, the shutter and the switch, centred in the room
-    /// between the preview and the gesture zone.
-    fn controls(&self, room: (f32, f32), now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The iPhone-style mode carousel: PHOTO · VIDEO · PORTRAIT · PRO.
+    fn mode_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = &self.look;
+        let current = self.mode();
+        let modes = [
+            (Mode::Photo, "Photo"),
+            (Mode::Video, "Video"),
+            (Mode::Portrait, "Portrait"),
+            (Mode::Pro, "Pro"),
+        ];
+        let buttons = modes.into_iter().enumerate().map(|(index, (mode, label))| {
+            let chosen = mode == current;
+            div()
+                .id(("mode", index))
+                .h(px(36.))
+                .px(px(14.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(chosen, |button| button.bg(color(look.palette.glass, 0.42)))
+                .text_size(px(if chosen { 13. } else { 12. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(solid(if chosen { look.accent } else { look.palette.foreground }))
+                .child(tr(label).to_string())
+                .on_click(cx.listener(move |this, _, _, cx| this.select_mode(mode, cx)))
+        });
+        div()
+            .occlude()
+            .p(px(3.))
+            .gap(px(2.))
+            .flex()
+            .rounded_full()
+            .backdrop_blur(px(floating::BACKDROP_BLUR))
+            .bg(color(look.palette.glass, ZOOM_TINT))
+            .children(buttons)
+    }
+
+    /// The last photo, the shutter and the switch, over the bottom of the
+    /// full-screen preview.
+    fn controls(&self, now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
         let look = &self.look;
         let foreground = look.palette.foreground;
         let ready = matches!(self.state, State::Live) && !self.capturing && !self.portrait_busy;
@@ -1356,14 +1416,10 @@ impl Camera {
                     .with_transformation(Transformation::rotate(radians(std::f32::consts::PI * turn))),
             )
             .on_click(cx.listener(|this, _, _, cx| this.switch(cx)));
-        let (top, bottom) = room;
         let side = |child: Option<Stateful<gpui::Div>>| div().flex_1().flex().justify_center().children(child);
         div()
-            .absolute()
-            .left(px(INSET))
-            .right(px(INSET))
-            .top(px(top))
-            .h(px(bottom - top))
+            .w_full()
+            .px(px(INSET))
             .flex()
             .items_center()
             .child(side(last))
@@ -1400,7 +1456,7 @@ impl Camera {
         Some(
             div()
                 .absolute()
-                .top(px(top + INSET))
+                .top(px(top))
                 .left_0()
                 .right_0()
                 .flex()
@@ -1411,17 +1467,34 @@ impl Camera {
 
     fn camera_screen(&self, window: &Window, now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
+        let width = f32::from(size.width);
         let height = f32::from(size.height);
-        let bounds = self.preview_bounds(f32::from(size.width), height);
-        let below = bounds.1 + bounds.3;
-        let bar_top = ((bounds.1 - self.status_top - BAR) / 2.0 + self.status_top).max(self.status_top + INSET);
+        let bar_top = self.status_top + INSET;
+        let live = matches!(self.state, State::Live);
         div()
             .size_full()
             .relative()
+            .child(self.preview(width, height, now, cx))
             .child(self.top_bar(bar_top, cx))
-            .child(self.preview(bounds, now, cx))
-            .children(self.notice(below, now))
-            .child(self.controls((below, height - GESTURE_INSET), now, cx))
+            .children(self.notice(bar_top + BAR + 8.0, now))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .pb(px(GESTURE_INSET + 10.0))
+                    .when(self.pro_mode && live, |stack| {
+                        stack.child(div().w_full().px(px(INSET)).child(self.pro_panel(cx)))
+                    })
+                    .child(self.lens_buttons(cx))
+                    .child(self.mode_bar(cx))
+                    .child(self.controls(now, cx)),
+            )
     }
 }
 

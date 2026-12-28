@@ -25,6 +25,8 @@ pub static CHINESE: &[(&str, &str)] = &[
     // The gallery.
     ("Photos", "照片"),
     ("Photo", "照片"),
+    ("Video", "视频"),
+    ("Portrait", "人像"),
     ("1 photo", "1 张照片"),
     ("{count} photos", "{count} 张照片"),
     ("{index} of {count}", "第 {index} 张，共 {count} 张"),
