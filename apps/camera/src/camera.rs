@@ -271,7 +271,7 @@ impl Camera {
             recording: false,
             record_pending: false,
             torch: false,
-            high_res: false,
+            high_res: true,
             video_8k: false,
             filters: filters::available(),
             filter_idx: 0,
@@ -885,12 +885,14 @@ impl Camera {
                 .any(|camera| Some(camera.id.as_str()) == self.camera.as_deref() && camera.role == "main")
     }
 
+    /// Restores the default maximum-resolution main camera mode (8192x6144).
     fn reset_resolution(&mut self) {
-        if self.high_res || self.video_8k {
-            self.high_res = false;
-            self.video_8k = false;
-            let _ = self.commands.try_send(Command::Resolution(None));
+        if self.high_res && !self.video_8k {
+            return;
         }
+        self.high_res = true;
+        self.video_8k = false;
+        let _ = self.commands.try_send(Command::Resolution(Some((8192, 6144))));
     }
 
     fn toggle_high_res(&mut self, cx: &mut Context<Self>) {
@@ -898,7 +900,7 @@ impl Camera {
             return;
         }
         let on = !self.high_res;
-        let resolution = if on { Some((8192, 6144)) } else { None };
+        let resolution = if on { Some((8192, 6144)) } else { Some((4096, 3072)) };
         if self.commands.try_send(Command::Resolution(resolution)).is_ok() {
             self.high_res = on;
             self.video_8k = false;
@@ -913,7 +915,7 @@ impl Camera {
             return;
         }
         let on = !self.video_8k;
-        let resolution = if on { Some((7680, 4320)) } else { None };
+        let resolution = if on { Some((7680, 4320)) } else { Some((8192, 6144)) };
         if self.commands.try_send(Command::Resolution(resolution)).is_ok() {
             self.video_8k = on;
             self.high_res = false;
