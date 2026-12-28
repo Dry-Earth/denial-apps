@@ -7,20 +7,19 @@ preview and develops the photos. The app opens the camera picked (the
 main back camera first), shows braun's previews, and names and keeps the
 photos.
 
-It keeps to Denial's mobile materials
-(denial/docs/MOBILE_APP_MATERIALS.md) as an opaque window: a camera is judged
-on its picture, so it is always dark, on black, whatever the appearance, with
-raised islands for its controls and glass only over its own picture. The
-preview is centred in the camera's upright aspect. Above it, a pill holds the
-timer (off, 3 s, 10 s; the shutter shows a stop while it counts) and the
-rule-of-thirds grid. On the preview, the lenses facing that way, by the
-main camera's zoom each shows: the way's own camera at 1x and 2x, where 2x
-crops the middle of the frame in the preview, its metering and the photo,
-and each other camera the device places against the main one in braun's
-calibration, such as an ultrawide at .6. Under it: the last photo, with a
-turning arc while photos develop, the shutter and the camera switch, which
-opens the other way's own camera.
-A tap on the preview focuses there, on a camera that can focus.
+The camera screen is full-screen and iPhone-style: the preview fills the
+window behind every control with `ObjectFit::Cover`, with soft scrims top
+and bottom for legibility. A floating top row carries the torch on the left
+and the timer (off, 3 s, 10 s; the shutter shows a stop while it counts) and
+rule-of-thirds grid on the right. Along the bottom, above the gesture area,
+sit the lens pills (.6/1/2/2.5 for back, 1/2 for front; 2.5 is the macro),
+the mode carousel (Photo, Video, Portrait, Pro) and the shutter row: the
+last photo with a turning arc while photos develop, the shutter and the
+camera switch, which opens the other way's own camera. Pro mode slides its
+manual shutter/ISO panel above the lens pills; Portrait holds the depth
+blur; Video turns the shutter into a red record button.
+A tap on the preview focuses there, on a camera that can focus, mapped
+through the same centred cover rectangle as the grid and focus mark.
 
 The gallery (`src/camera/gallery.rs`, `src/library.rs`) shows the photos one
 by one: swipe between them, tap to hide the bars, double tap to zoom in
@@ -82,3 +81,9 @@ against the Arch Linux ARM sysroot; from the workspace root,
 package puts the binary in `/usr/lib/denial-apps/`. It runs next to braun.
 
 Both write to `target/` at the denial-apps root.
+
+For hummer, the custom UI and braun are also installed as a standalone
+override under `/usr/local` (binary `/usr/local/lib/hummer-camera/camera`,
+desktop entry `org.dryearth.HummerCamera.desktop`, braun
+`/usr/local/libexec/braun-hummer` with a systemd drop-in) so package updates
+cannot replace them. See `hummer/camera-standalone` in the local port tree.
