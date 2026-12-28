@@ -63,3 +63,18 @@ jobs:
         with:
           name: denial-camera-hummer
           path: work/denial-apps/target/release/camera
+
+      - name: Build braun for the camera service
+        working-directory: work/phonewave/services/camera/braun
+        run: |
+          cargo build --release --locked --bin braun --bin braunctl
+          file target/release/braun target/release/braunctl
+          ls -l target/release/braun target/release/braunctl
+
+      - name: Upload braun binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: braun-hummer
+          path: |
+            work/phonewave/services/camera/braun/target/release/braun
+            work/phonewave/services/camera/braun/target/release/braunctl

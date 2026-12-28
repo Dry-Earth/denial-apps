@@ -1,5 +1,6 @@
 mod camera;
 mod engine;
+mod filters;
 mod library;
 mod roll;
 mod session;

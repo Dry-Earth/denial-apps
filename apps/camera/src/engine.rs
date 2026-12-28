@@ -88,6 +88,11 @@ pub enum Command {
     PortraitBlur(bool),
     /// Manual exposure as `(exposure_us, analogue_gain)`, or `None` for auto.
     Exposure(Option<(f32, f32)>),
+    /// Open the main camera in this sensor mode (8192x6144 for 50MP photos,
+    /// 7680x4320 for 8K), or `None` for the binned preview mode.
+    Resolution(Option<(u32, u32)>),
+    /// Apply this stock LUT to photos after braun develops them; `None` off.
+    Filter(Option<crate::filters::Filter>),
 }
 
 pub enum Event {
@@ -183,6 +188,8 @@ struct Engine {
     recording: Option<Recording>,
     portrait_busy: bool,
     portrait_blur: bool,
+    resolution: Option<(u32, u32)>,
+    filter: Option<crate::filters::Filter>,
     depth: Option<Arc<DepthMap>>,
     last_depth: Option<PathBuf>,
 }
@@ -222,6 +229,8 @@ pub fn run(
         recording: None,
         portrait_busy: false,
         portrait_blur: false,
+        resolution: None,
+        filter: None,
         depth: None,
         last_depth: None,
     };
@@ -286,7 +295,12 @@ impl Engine {
         let Some(id) = wanted else {
             return self.failed("no camera".into());
         };
-        if self.send(&Request::Open(id.clone()), &[]) {
+        let main = self.cameras.iter().any(|camera| camera.id == id && camera.role == "main");
+        let sent = match self.resolution.filter(|_| main) {
+            Some((width, height)) => self.send(&Request::OpenSize(id.clone(), width, height), &[]),
+            None => self.send(&Request::Open(id.clone()), &[]),
+        };
+        if sent {
             self.open = Some(id);
         }
     }
@@ -367,6 +381,17 @@ impl Engine {
             }
             Command::Exposure(setting) => {
                 self.send(&Request::Exposure(setting), &[]);
+            }
+            Command::Resolution(resolution) => {
+                if self.resolution != resolution {
+                    self.resolution = resolution;
+                    if self.shown && self.session.is_some() {
+                        self.open_wanted();
+                    }
+                }
+            }
+            Command::Filter(filter) => {
+                self.filter = filter;
             }
         }
     }
@@ -525,11 +550,29 @@ impl Engine {
                     let Some(shot) = self.shots.remove(&shot) else {
                         continue;
                     };
-                    let event = match std::fs::rename(&shot.partial, &shot.path) {
-                        Ok(()) => Event::Saved(shot.path, shot.at),
-                        Err(error) => Event::PhotoFailed(format!("saving the photo: {error}")),
-                    };
-                    let _ = self.events.send_blocking(event);
+                    if let Some(filter) = self.filter.clone() {
+                        let events = self.events.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("camera-filter".into())
+                            .spawn(move || {
+                                let result = crate::filters::apply_file(&shot.partial, &filter)
+                                    .and_then(|()| std::fs::rename(&shot.partial, &shot.path).map_err(|error| error.to_string()));
+                                let event = match result {
+                                    Ok(()) => Event::Saved(shot.path, shot.at),
+                                    Err(error) => {
+                                        let _ = std::fs::remove_file(&shot.partial);
+                                        Event::PhotoFailed(format!("applying filter: {error}"))
+                                    }
+                                };
+                                let _ = events.send_blocking(event);
+                            });
+                    } else {
+                        let event = match std::fs::rename(&shot.partial, &shot.path) {
+                            Ok(()) => Event::Saved(shot.path, shot.at),
+                            Err(error) => Event::PhotoFailed(format!("saving the photo: {error}")),
+                        };
+                        let _ = self.events.send_blocking(event);
+                    }
                 }
                 Reply::Failed(0, error) => {
                     // The bursts not yet in went with the camera.

@@ -27,6 +27,7 @@ use braun::client::Info;
 use futures_lite::StreamExt;
 
 use crate::engine::{Command, Commands, Event, Facing};
+use crate::filters::{self, Filter};
 use crate::library::{self, Loaded, Request};
 use crate::roll::Roll;
 use crate::session;
@@ -150,6 +151,13 @@ pub struct Camera {
     record_pending: bool,
     /// The rear torch is on.
     torch: bool,
+    /// Main rear camera opened in its 50MP 8192x6144 remosaic mode.
+    high_res: bool,
+    /// Main rear camera opened in its 8K 7680x4320 remosaic mode for video.
+    video_8k: bool,
+    /// Stock LUTs installed for photos; index 0 is no filter.
+    filters: Vec<Filter>,
+    filter_idx: usize,
     /// portraitd is computing a dual-camera depth map.
     portrait_busy: bool,
     /// Portrait depth blur preview is active.
@@ -263,6 +271,10 @@ impl Camera {
             recording: false,
             record_pending: false,
             torch: false,
+            high_res: false,
+            video_8k: false,
+            filters: filters::available(),
+            filter_idx: 0,
             portrait_busy: false,
             portrait_blur: false,
             pro_mode: false,
@@ -709,6 +721,7 @@ impl Camera {
         if self.capturing || self.recording || self.record_pending || self.portrait_busy {
             return false;
         }
+        self.reset_resolution();
         if self.torch {
             self.torch = false;
             let _ = self.commands.try_send(Command::Torch(false));
@@ -785,6 +798,7 @@ impl Camera {
         if self.mode() == mode {
             return;
         }
+        self.reset_resolution();
         match mode {
             Mode::Photo => {
                 self.leave_pro();
@@ -857,6 +871,72 @@ impl Camera {
         if self.pro_manual {
             self.pro_manual = false;
             let _ = self.commands.try_send(Command::Exposure(None));
+            cx.notify();
+        }
+    }
+
+    /// True when the open camera is the main rear camera, the only sensor
+    /// with 50MP/8K remosaic modes.
+    fn main_back(&self) -> bool {
+        self.facing == Facing::Back
+            && self
+                .cameras
+                .iter()
+                .any(|camera| Some(camera.id.as_str()) == self.camera.as_deref() && camera.role == "main")
+    }
+
+    fn reset_resolution(&mut self) {
+        if self.high_res || self.video_8k {
+            self.high_res = false;
+            self.video_8k = false;
+            let _ = self.commands.try_send(Command::Resolution(None));
+        }
+    }
+
+    fn toggle_high_res(&mut self, cx: &mut Context<Self>) {
+        if !self.main_back() || self.mode() != Mode::Photo || self.capturing || self.recording || self.record_pending || self.portrait_busy {
+            return;
+        }
+        let on = !self.high_res;
+        let resolution = if on { Some((8192, 6144)) } else { None };
+        if self.commands.try_send(Command::Resolution(resolution)).is_ok() {
+            self.high_res = on;
+            self.video_8k = false;
+            self.state = State::Opening;
+            self.note(if on { tr("50MP mode") } else { tr("50MP off") });
+            cx.notify();
+        }
+    }
+
+    fn toggle_video_8k(&mut self, cx: &mut Context<Self>) {
+        if !self.main_back() || self.mode() != Mode::Video || self.recording || self.record_pending || self.portrait_busy || self.capturing {
+            return;
+        }
+        let on = !self.video_8k;
+        let resolution = if on { Some((7680, 4320)) } else { None };
+        if self.commands.try_send(Command::Resolution(resolution)).is_ok() {
+            self.video_8k = on;
+            self.high_res = false;
+            self.state = State::Opening;
+            self.note(if on { tr("8K video") } else { tr("8K off") });
+            cx.notify();
+        }
+    }
+
+    /// Cycles the installed stock LUT filters: off, then each filter. The
+    /// LUT is applied to developed photos on their way into the gallery.
+    fn cycle_filter(&mut self, cx: &mut Context<Self>) {
+        let count = self.filters.len();
+        if count == 0 {
+            return;
+        }
+        self.filter_idx = (self.filter_idx + 1) % (count + 1);
+        let filter = (self.filter_idx > 0).then(|| self.filters[self.filter_idx - 1].clone());
+        let label = filter
+            .as_ref()
+            .map_or_else(|| tr("Filter off").to_string(), |filter| filter.label.clone());
+        if self.commands.try_send(Command::Filter(filter)).is_ok() {
+            self.note(label);
             cx.notify();
         }
     }
@@ -1028,7 +1108,43 @@ impl Camera {
             .active(move |button| button.bg(pressed))
             .child(icon(Icon::Sun, px(20.), tint(self.torch)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_torch(cx)));
+        let badge = |id: &'static str, label: String, on: bool| {
+            div()
+                .id(id)
+                .occlude()
+                .h(px(BAR))
+                .px(px(14.))
+                .rounded_full()
+                .bg(if on { color(look.accent, 0.30) } else { glass })
+                .backdrop_blur(blur)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .active(move |button| button.bg(pressed))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tint(on))
+                .child(label)
+        };
+        let high_res = badge("high-res", "50MP".to_string(), self.high_res)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_high_res(cx)));
+        let video_8k = badge("video-8k", "8K".to_string(), self.video_8k)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_video_8k(cx)));
+        let filter_label = if self.filter_idx == 0 {
+            tr("FX").to_string()
+        } else {
+            self.filters
+                .get(self.filter_idx - 1)
+                .map(|filter| filter.label.chars().take(9).collect::<String>())
+                .unwrap_or_else(|| tr("FX").to_string())
+        };
+        let filter_button = badge("filter", filter_label, self.filter_idx > 0)
+            .on_click(cx.listener(|this, _, _, cx| this.cycle_filter(cx)));
         let torch_slot = if self.facing == Facing::Back { Some(torch) } else { None };
+        let show_high_res = self.main_back() && self.mode() == Mode::Photo;
+        let show_8k = self.main_back() && self.mode() == Mode::Video;
+        let show_filter = !self.filters.is_empty() && self.mode() != Mode::Video;
         div()
             .absolute()
             .top(px(top))
@@ -1038,7 +1154,16 @@ impl Camera {
             .flex()
             .items_center()
             .justify_between()
-            .child(div().size(px(BAR)).children(torch_slot))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .children(torch_slot)
+                    .when(show_high_res, |group| group.child(high_res))
+                    .when(show_8k, |group| group.child(video_8k))
+                    .when(show_filter, |group| group.child(filter_button)),
+            )
             .child(
                 div()
                     .occlude()
