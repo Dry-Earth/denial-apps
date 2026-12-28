@@ -1003,16 +1003,17 @@ impl Camera {
         }
     }
 
-    /// The upright frame inside a full-screen preview drawn with
-    /// `ObjectFit::Cover`: the image fills the window and crops the overflow
-    /// symmetrically. Used to map taps to the sensor and to draw the grid.
-    fn cover_rect(&self, width: f32, height: f32) -> (f32, f32, f32, f32) {
+    /// The upright frame of the whole sensor image inside the window, drawn
+    /// with `ObjectFit::Contain` (letterboxed, never cropped): what the
+    /// viewfinder shows is exactly what the photo captures. Used to map taps
+    /// to the sensor and to draw the grid and focus mark.
+    fn frame_rect(&self, width: f32, height: f32) -> (f32, f32, f32, f32) {
         let aspect = self.aspect.max(0.01);
         let screen_aspect = (height / width.max(1.0)).max(0.01);
         let (w, h) = if aspect > screen_aspect {
-            (width, width * aspect)
-        } else {
             (height / aspect, height)
+        } else {
+            (width, width * aspect)
         };
         ((width - w) / 2.0, (height - h) / 2.0, w, h)
     }
@@ -1182,11 +1183,11 @@ impl Camera {
             )
     }
 
-    /// The full-screen preview behind every control. It is drawn with
-    /// `ObjectFit::Cover`; taps are mapped through the same centred cover
+    /// The full-frame preview behind every control. It is drawn with
+    /// `ObjectFit::Contain`; taps are mapped through the same centred frame
     /// rectangle as the grid and focus mark.
     fn preview(&self, width: f32, height: f32, now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
-        let (ix, iy, iw, ih) = self.cover_rect(width, height);
+        let (ix, iy, iw, ih) = self.frame_rect(width, height);
         let look = &self.look;
         let layer = || div().absolute().inset_0();
         let mut area = div()
@@ -1203,7 +1204,7 @@ impl Camera {
         if let Some(image) = &self.preview
             && !matches!(self.state, State::Failed(_))
         {
-            area = area.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover));
+            area = area.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain));
             if matches!(self.state, State::Opening) {
                 area = area.child(
                     layer()
