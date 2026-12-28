@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use denial_look::mobile::GESTURE_INSET;
-use denial_look::{Appearance, INSET, Look, SettingsWatch, Tween, decelerate, floating, motion, palette};
+use denial_look::{Appearance, INSET, Look, SettingsWatch, Tween, decelerate, motion, palette};
 use denial_look_gpui::{Icon, chip, color, icon, island, solid};
 use gpui::{
     App, AsyncApp, AsyncWindowContext, ClickEvent, Context, FocusHandle, Focusable, Font, FontWeight, ListState,
@@ -69,8 +69,6 @@ const MARK_LAND: f32 = 1.3;
 const MARK_FOR: Duration = Duration::from_millis(900);
 /// The rule-of-thirds lines.
 const GRID_ALPHA: f32 = 0.4;
-/// Tint over the blurred last frame while the camera opens.
-const OPENING_TINT: f32 = 0.35;
 /// The preview blinks dark this deep when the burst starts.
 const BLINK: f32 = 0.75;
 /// One turn of the developing arc.
@@ -1054,8 +1052,7 @@ impl Camera {
     /// the timer and grid in a glass pill on the right.
     fn top_bar(&self, top: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let look = &self.look;
-        let glass = color(look.palette.glass, 0.38);
-        let blur = px(floating::BACKDROP_BLUR);
+        let glass = color(look.palette.glass, 0.55);
         let tint = |on: bool| solid(if on { look.accent } else { look.palette.foreground });
         let pressed = solid(look.palette.control);
         let button = |id: &'static str| {
@@ -1103,7 +1100,6 @@ impl Camera {
             .size(px(BAR))
             .rounded_full()
             .bg(glass)
-            .backdrop_blur(blur)
             .flex()
             .items_center()
             .justify_center()
@@ -1119,7 +1115,6 @@ impl Camera {
                 .px(px(14.))
                 .rounded_full()
                 .bg(if on { color(look.accent, 0.30) } else { glass })
-                .backdrop_blur(blur)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1173,7 +1168,6 @@ impl Camera {
                     .h_full()
                     .rounded_full()
                     .bg(glass)
-                    .backdrop_blur(blur)
                     .p(px(2.))
                     .flex()
                     .items_center()
@@ -1205,23 +1199,7 @@ impl Camera {
             && !matches!(self.state, State::Failed(_))
         {
             area = area.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain));
-            if matches!(self.state, State::Opening) {
-                area = area.child(
-                    layer()
-                        .backdrop_blur(px(floating::BACKDROP_BLUR))
-                        .bg(color(look.palette.glass, OPENING_TINT)),
-                );
-            }
         }
-        // Soft scrims top and bottom keep white controls readable over a
-        // bright scene; each strip is translucent black so the preview stays
-        // visible beneath.
-        area = area
-            .child(div().absolute().top_0().left_0().right_0().h(px(150.)).bg(color(0x000000, 0.08)))
-            .child(div().absolute().top_0().left_0().right_0().h(px(96.)).bg(color(0x000000, 0.12)))
-            .child(div().absolute().bottom_0().left_0().right_0().h(px(420.)).bg(color(0x000000, 0.08)))
-            .child(div().absolute().bottom_0().left_0().right_0().h(px(280.)).bg(color(0x000000, 0.10)))
-            .child(div().absolute().bottom_0().left_0().right_0().h(px(160.)).bg(color(0x000000, 0.12)));
         if self.grid {
             let line = || div().absolute().bg(color(0xffffff, GRID_ALPHA));
             for third in [1.0 / 3.0, 2.0 / 3.0] {
@@ -1354,7 +1332,6 @@ impl Camera {
             .p(px(8.))
             .rounded(px(look.group_radius()))
             .bg(color(look.palette.glass, 0.55))
-            .backdrop_blur(px(floating::BACKDROP_BLUR))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -1420,8 +1397,7 @@ impl Camera {
             .gap(px(4.))
             .flex()
             .rounded_full()
-            .backdrop_blur(px(floating::BACKDROP_BLUR))
-            .bg(color(look.palette.glass, ZOOM_TINT))
+            .bg(color(look.palette.glass, 0.55))
             .children(buttons)
     }
 
@@ -1459,8 +1435,7 @@ impl Camera {
             .gap(px(2.))
             .flex()
             .rounded_full()
-            .backdrop_blur(px(floating::BACKDROP_BLUR))
-            .bg(color(look.palette.glass, ZOOM_TINT))
+            .bg(color(look.palette.glass, 0.55))
             .children(buttons)
     }
 
