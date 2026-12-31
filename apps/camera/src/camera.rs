@@ -892,7 +892,7 @@ impl Camera {
         }
         self.high_res = false;
         self.video_8k = false;
-        let _ = self.commands.try_send(Command::Resolution(None));
+        let _ = self.commands.try_send(Command::Resolution(Some((4096, 3072))));
     }
 
     fn toggle_high_res(&mut self, cx: &mut Context<Self>) {
@@ -915,7 +915,7 @@ impl Camera {
             return;
         }
         let on = !self.video_8k;
-        let resolution = if on { Some((7680, 4320)) } else { None };
+        let resolution = if on { Some((7680, 4320)) } else { Some((4096, 3072)) };
         if self.commands.try_send(Command::Resolution(resolution)).is_ok() {
             self.video_8k = on;
             self.high_res = false;

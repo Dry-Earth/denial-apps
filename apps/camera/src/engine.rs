@@ -229,7 +229,7 @@ pub fn run(
         recording: None,
         portrait_busy: false,
         portrait_blur: false,
-        resolution: None,
+        resolution: Some((4096, 3072)),
         filter: None,
         depth: None,
         last_depth: None,
