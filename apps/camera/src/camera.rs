@@ -149,7 +149,8 @@ pub struct Camera {
     record_pending: bool,
     /// The rear torch is on.
     torch: bool,
-    /// Main rear camera opened in its 50MP 8192x6144 remosaic mode.
+    /// Main rear camera saves 50MP 8192x6144 photos while the live preview
+    /// stays in the fast binned mode; the badge is always on in Photo mode.
     high_res: bool,
     /// Main rear camera opened in its 8K 7680x4320 remosaic mode for video.
     video_8k: bool,
@@ -269,7 +270,7 @@ impl Camera {
             recording: false,
             record_pending: false,
             torch: false,
-            high_res: false,
+            high_res: true,
             video_8k: false,
             filters: filters::available(),
             filter_idx: 0,
@@ -883,31 +884,22 @@ impl Camera {
                 .any(|camera| Some(camera.id.as_str()) == self.camera.as_deref() && camera.role == "main")
     }
 
-    /// Restores the default fast main-camera mode (the binned 4096x3072
-    /// sensor mode). 50MP and 8K stay opt-in through their toggles so the
-    /// preview is not stuck in the slow full-resolution remosaic mode.
+    /// Keeps the main camera's live preview in the fast binned 4096x3072
+    /// sensor mode.  Photos still switch to the full 50MP 8192x6144 mode for
+    /// each shutter inside braun, so maximum-resolution capture does not make
+    /// the viewfinder lag or slow autofocus down.
     fn reset_resolution(&mut self) {
-        if !self.high_res && !self.video_8k {
-            return;
-        }
-        self.high_res = false;
+        self.high_res = true;
         self.video_8k = false;
         let _ = self.commands.try_send(Command::Resolution(Some((4096, 3072))));
     }
 
     fn toggle_high_res(&mut self, cx: &mut Context<Self>) {
-        if !self.main_back() || self.mode() != Mode::Photo || self.capturing || self.recording || self.record_pending || self.portrait_busy {
-            return;
-        }
-        let on = !self.high_res;
-        let resolution = if on { Some((8192, 6144)) } else { Some((4096, 3072)) };
-        if self.commands.try_send(Command::Resolution(resolution)).is_ok() {
-            self.high_res = on;
-            self.video_8k = false;
-            self.state = State::Opening;
-            self.note(if on { tr("50MP mode") } else { tr("50MP off") });
-            cx.notify();
-        }
+        // 50MP photos are always captured from the binned preview; there is
+        // no lower-resolution photo mode to toggle off any more.
+        self.high_res = true;
+        self.note(tr("50MP photos always on").to_string());
+        cx.notify();
     }
 
     fn toggle_video_8k(&mut self, cx: &mut Context<Self>) {
@@ -918,7 +910,7 @@ impl Camera {
         let resolution = if on { Some((7680, 4320)) } else { Some((4096, 3072)) };
         if self.commands.try_send(Command::Resolution(resolution)).is_ok() {
             self.video_8k = on;
-            self.high_res = false;
+            self.high_res = true;
             self.state = State::Opening;
             self.note(if on { tr("8K video") } else { tr("8K off") });
             cx.notify();
